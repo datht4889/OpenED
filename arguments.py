@@ -97,6 +97,14 @@ def add_data_args(parser: argparse.ArgumentParser):
     group.add_argument("--eval-ppl", action="store_true")
     group.add_argument("--eval-rw", action="store_true")
     group.add_argument("--eval-gen", action="store_true")
+    group.add_argument("--eval-gen-mode", type=str, default="every", choices=["every", "final"],
+                       help="every: dev and test answers after each epoch (historical); final: test answers "
+                            "after the last update only, and a loss-only dev pass for the adaptive methods")
+    group.add_argument("--eval-loss-batch-size", type=int, default=32,
+                       help="rows per chunk of the evaluation loss pass (32 = the historical eval batch)")
+    group.add_argument("--dynamic-pad", action="store_true",
+                       help="pad each batch to its longest row (rounded up to 64) instead of --max-length; "
+                            "ignored with a span loss or --student-gen")
     
     group.add_argument("--only-prompt", action="store_true")
     return parser
@@ -128,6 +136,9 @@ def add_hp_args(parser: argparse.ArgumentParser):
                        help='total number of epochs to train over all training runs')
     group.add_argument('--training-epochs', type=int, default=10000)
     group.add_argument("--gradient-accumulation-steps", type=int, default=1)
+    group.add_argument("--loss-group-size", type=int, default=None,
+                       help="rows per logical micro-batch, the unit the CE/KD loss is defined over; "
+                            "--batch-size (the physical batch) must be a multiple of it (default: --batch-size)")
     group.add_argument("--gradient-checkpointing", action="store_true")
     group.add_argument("--attn-dtype", default=None)
     
@@ -216,8 +227,9 @@ def add_distillm_args(parser: argparse.ArgumentParser):
     group.add_argument("--student_layer_mapping", nargs='+', type=int, default=[-1])
     group.add_argument("--teacher_layer_mapping", nargs='+', type=int, default=[-1])
     group.add_argument("--split_layer_mapping", nargs='+', type=int, default=[0, 0, 0, 0])
-    group.add_argument("--span_metric", type=str, default="cosine", choices=["cosine", "dot", "l2"],
-                       help="span relational distance: cosine | dot | l2(euclidean)")
+    group.add_argument("--span_metric", type=str, default="cosine", choices=["cosine", "dot", "l2", "cka"],
+                       help="span relational distance: cosine | dot | l2(euclidean) | cka "
+                            "(linear CKA per batch item; drops the omega_ik weighting)")
     group.add_argument("--use_dsa", action="store_true")
     group.add_argument("--use_hs", action="store_true")
 
@@ -234,7 +246,17 @@ def add_gen_args(parser: argparse.ArgumentParser):
     group.add_argument("--repetition-penalty", type=float, default=None)
     group.add_argument("--num-beams", type=int, default=1)
     group.add_argument("--temperature", type=float, default=1)
-    
+    group.add_argument("--strict-generation", action="store_true",
+                       help="use every GenerationConfig as written; by default transformers fills fields "
+                            "left at their library default from the model's generation_config.json (see "
+                            "gen_config.py), which is how all runs so far were made")
+    group.add_argument("--gen-backend", choices=["hf", "vllm"], default="hf",
+                       help="hf: answers come from model.generate(); vllm: from tools/vllm_generate.py in the "
+                            "vLLM environment, with the settings generate() would use (gen_backend.py)")
+    group.add_argument("--compile-generation", action="store_true",
+                       help="sample inside training steps (self-distillation, DistiLLM/AMiD) with a static KV "
+                            "cache, which transformers compiles (gen_config.train_generation_kwargs)")
+
     return parser
 
 
@@ -281,6 +303,12 @@ def add_ced_args(parser: argparse.ArgumentParser):
                        help="sampling temperature of the on-policy response")
     group.add_argument("--ced-sd-div", type=str, default="fkl", choices=["fkl", "rkl"],
                        help="fkl = KL(teacher||student) (SDFT code default), rkl = KL(student||teacher)")
+    group.add_argument("--ced-sd-omission-mask", action="store_true",
+                       help="drop from the SD loss the tokens of sampled old-type records that are "
+                            "grounded in the sentence but absent from the reference y~ (ced_omask.py)")
+    group.add_argument("--ced-sd-mix", type=str, default="sum", choices=["sum", "random"],
+                       help="sum = token KD and SD on every step; random = each optimizer step keeps "
+                            "one of the two KL terms (p = 0.5). Span loss and CE are unchanged.")
     group.add_argument("--ced-sd-probe", type=int, default=64,
                        help="rows used to check, before training, that the teacher copies the reference (0 = off)")
     # Ablation knobs. The defaults reproduce SDFT; none of these is part of the method.
@@ -291,6 +319,13 @@ def add_ced_args(parser: argparse.ArgumentParser):
                        help="also drop samples that are not valid JSON from the SD loss")
     group.add_argument("--ced-sd-warmup", type=float, default=0.0,
                        help="fraction of total_iters to train before SD starts (0 = from step 1)")
+    # SDFT as a baseline on its own (main.py of the SDFT release)
+    group.add_argument("--ced-sd-only", action="store_true",
+                       help="SDFT baseline: the update is the SD loss alone (no CE, no KD from the "
+                            "previous model)")
+    group.add_argument("--ced-sd-skip-tokens", type=int, default=0,
+                       help="leave the first N sampled tokens of each response out of the SD loss "
+                            "(SDFT num_loss_tokens_to_skip; its main.py uses 3)")
     # CL-LoRA baselines (cl_lora/): which method + its reg/ratio knobs
     group.add_argument("--cl-method", type=str, default=None,
                        choices=["inclora", "olora", "migu", "tree",

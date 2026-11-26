@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import random
+import shutil
 
 import numpy as np
 import torch
@@ -36,10 +37,13 @@ from peft import (
 )
 
 from ed_eval import ed_evaluate
+from ced_step import group_slices
 from cl_lora.multi_adapter import CLLoRAManager, lora_layers
 from cl_lora import migu as migu_mod
 from cl_lora import treelora as tree_mod
 from cl_lora import gainlora as gain_mod
+from cl_lora.vllm_export import WHOLE, effective_backend, export_summed_adapters
+from gen_backend import find_vllm_python, meta_model, resolve_generation_config, run_vllm, unpadded_prompts, vllm_params
 from cl_lora.inflora import ActivationCollector, DualGPM, design_B
 from cl_lora.epi import (
     MahalanobisRouter,
@@ -72,6 +76,8 @@ def parse_args():
     p.add_argument("--batch-size", type=int, default=2)
     p.add_argument("--eval-batch-size", type=int, default=16)
     p.add_argument("--grad-accum", type=int, default=16)
+    p.add_argument("--loss-group-size", type=int, default=None,
+                   help="rows per logical micro-batch; the CE is a token mean per group (default: --batch-size)")
     p.add_argument("--warmup-ratio", type=float, default=0.1)
     p.add_argument("--clip-grad", type=float, default=1.0)
     p.add_argument("--max-length", type=int, default=768)
@@ -83,6 +89,11 @@ def parse_args():
     p.add_argument("--limit", type=int, default=-1, help="truncate each split to N rows (debug/smoke)")
     p.add_argument("--save", required=True)
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--ours", action="store_true",
+                   help="add our distillation (f12_pl recipe, cl_lora/ours.py); inclora/olora/tree")
+    p.add_argument("--gen-backend", choices=["hf", "vllm"], default="hf",
+                   help="vllm: evaluation answers from vLLM (cl_lora/vllm_export.py); "
+                        "GainLoRA and EPI keep Hugging Face generation")
     return p.parse_args()
 
 
@@ -202,6 +213,11 @@ def runtime_fingerprint():
         os.path.join(module_root, "migu.py"),
         os.path.join(module_root, "multi_adapter.py"),
         os.path.join(module_root, "treelora.py"),
+        os.path.join(module_root, "ours.py"),
+        os.path.join(project_root, "distillm", "losses.py"),
+        os.path.join(project_root, "tools", "ced_pseudo_label.py"),
+        os.path.join(module_root, "vllm_export.py"),
+        os.path.join(project_root, "gen_backend.py"),
     ])
 
 
@@ -256,7 +272,7 @@ def _collect_input_cov(a, model, ds, device):
     """Run a small calibration pass; return an ActivationCollector keyed by LoRA-layer name."""
     layers = {name: mod.base_layer for name, mod in lora_layers(model) if hasattr(mod, "base_layer")}
     coll = ActivationCollector(layers)
-    loader = DataLoader(ds, batch_size=a.batch_size, shuffle=True, collate_fn=ds.collate_train)
+    loader = DataLoader(ds, batch_size=a.loss_group_size, shuffle=True, collate_fn=ds.collate_train)
     model.eval()
     seen = 0
     for mb, _ in loader:
@@ -345,7 +361,32 @@ def epi_router_diagnostics(a, model, tok, device, router, streams, upto):
     }
 
 
-def train_task(a, model, ds, device, task_id, mgr, migu, tree, gates):
+def grouped_step_loss(a, model, mb, labels, task_id, mgr, tree, cur, device):
+    """The 4257d86 micro-step loss of train_task, per group of --loss-group-size rows, summed and
+    divided by the groups of a full --batch-size batch, so each keeps its 1/accumulation weight
+    (a short last batch included). Each group gets a token-mean CE, plus O-LoRA's orthogonality
+    term, minus TreeLoRA's regularizer. TreeLoRA's bandit steps once per group, as it stepped
+    once per micro-step."""
+    logits = model(**mb, use_cache=False).logits
+    shifted, target = logits[:, :-1], labels[:, 1:]
+    sig = tree_mod.signature_from_model(model, cur) if tree is not None else None
+    losses = []
+    for gs in group_slices(labels.size(0), a.loss_group_size):
+        loss = torch.nn.functional.cross_entropy(
+            shifted[gs].reshape(-1, logits.size(-1)).float(), target[gs].reshape(-1))
+        if mgr is not None and a.cl_method in ORTH:
+            loss = loss + mgr.orth_loss(cur)
+        if tree is not None:
+            tree.step()
+            tree.insert_grad(sig)
+            if task_id > 0:
+                prev = tree.tree_search(task_id, device)
+                loss = loss - tree.get_loss(sig, loss, task_id, prev)
+        losses.append(loss)
+    return torch.stack(losses).sum() / (a.batch_size // a.loss_group_size)
+
+
+def train_task(a, model, ds, device, task_id, mgr, migu, tree, gates, ours=None):
     sampler = DistributedSampler(
         ds,
         num_replicas=1,
@@ -375,7 +416,8 @@ def train_task(a, model, ds, device, task_id, mgr, migu, tree, gates):
         num_training_steps=total_updates,
     )
     if tree is not None:
-        tree.new_epoch_init(micro_steps_per_epoch * a.epochs)
+        # the bandit schedule counts logical micro-steps (loss groups), as before
+        tree.new_epoch_init(micro_steps_per_epoch * (a.batch_size // a.loss_group_size) * a.epochs)
     cur = mgr.task_adapters[-1] if mgr is not None else None
     model.train()
     opt.zero_grad(set_to_none=True)
@@ -388,18 +430,24 @@ def train_task(a, model, ds, device, task_id, mgr, migu, tree, gates):
             labels = nmb["label"].to(device)
             if gates is not None:
                 gates.set_batch_gates(mb["input_ids"], mb["attention_mask"])
-            logits = model(**mb, use_cache=False).logits
-            loss = torch.nn.functional.cross_entropy(
-                logits[:, :-1].reshape(-1, logits.size(-1)).float(), labels[:, 1:].reshape(-1))
-            if mgr is not None and a.cl_method in ORTH:
-                loss = loss + mgr.orth_loss(cur)
-            if tree is not None:
-                tree.step()
-                sig = tree_mod.signature_from_model(model, cur)
-                tree.insert_grad(sig)
-                if task_id > 0:
-                    prev = tree.tree_search(task_id, device)
-                    loss = loss - tree.get_loss(sig, loss, task_id, prev)
+            if ours is not None:
+                # --ours keeps one loss group per batch (main() checks it), so it sees the full logits
+                ours.before_forward()
+                logits = model(**mb, use_cache=False).logits
+                loss = torch.nn.functional.cross_entropy(
+                    logits[:, :-1].reshape(-1, logits.size(-1)).float(), labels[:, 1:].reshape(-1))
+                loss = ours.loss(mb, nmb, logits, labels, loss)
+                if mgr is not None and a.cl_method in ORTH:
+                    loss = loss + mgr.orth_loss(cur)
+                if tree is not None:
+                    tree.step()
+                    sig = tree_mod.signature_from_model(model, cur)
+                    tree.insert_grad(sig)
+                    if task_id > 0:
+                        prev = tree.tree_search(task_id, device)
+                        loss = loss - tree.get_loss(sig, loss, task_id, prev)
+            else:
+                loss = grouped_step_loss(a, model, mb, labels, task_id, mgr, tree, cur, device)
             (loss / a.grad_accum).backward()
             if migu is not None:
                 migu.mask_grads()
@@ -429,6 +477,30 @@ def _generate(a, model, tok, mb):
     return tok.batch_decode(gen[:, mb["input_ids"].size(1):], skip_special_tokens=True)
 
 
+def cl_generation_config(model, tok):
+    """The settings _generate()'s generate() call decodes with."""
+    return resolve_generation_config(model, None, do_sample=False, eos_token_id=[tok.eos_token_id, 151643],
+                                     pad_token_id=tok.pad_token_id)
+
+
+def _vllm_generate(a, model, tok, mgr, prompts):
+    """Greedy answers from vLLM for the evaluated model (cl_lora/vllm_export.py)."""
+    params = vllm_params(cl_generation_config(model, tok))
+    requests = [{"prompt_token_ids": prompt, "max_tokens": a.max_length - a.max_prompt_length, "seed": 0}
+                for prompt in prompts]
+    work_dir = os.path.join(a.save, "vllm_tmp")
+    if a.cl_method in WHOLE:
+        model_dir, lora_dir, rank = os.path.join(work_dir, "model"), None, 0
+        model.save_pretrained(model_dir, safe_serialization=True)
+    else:
+        model_dir, lora_dir = a.model_path, os.path.join(work_dir, "adapter")
+        rank = export_summed_adapters(model, mgr.task_adapters, a.model_path, lora_dir)
+    outputs = run_vllm(work_dir, model_dir, requests, params, lora_dir=lora_dir, max_lora_rank=rank,
+                       max_model_len=a.max_length, vllm_py=a.vllm_py)
+    shutil.rmtree(work_dir, ignore_errors=True)
+    return tok.batch_decode([output["token_ids"] for output in outputs], skip_special_tokens=True)
+
+
 @torch.no_grad()
 def eval_task(a, model, tok, device, upto, mgr, router=None, gates=None):
     ds = JsonlED(os.path.join(a.data_root, str(upto), "test.jsonl"),
@@ -438,6 +510,13 @@ def eval_task(a, model, tok, device, upto, mgr, router=None, gates=None):
         mgr.consolidate()                              # activate all branches (summed forward)
     preds, refs = [], []
     model.eval()
+    if effective_backend(a.cl_method, a.gen_backend) == "vllm":
+        prompts = []
+        for mb, answers in loader:
+            prompts.extend(unpadded_prompts(mb["input_ids"], mb["attention_mask"]))
+            refs.extend([[x] for x in answers])
+        preds = _vllm_generate(a, model, tok, mgr, prompts)
+        return ed_evaluate(preds, refs), preds, refs
     for mb, answers in loader:
         mb = {k: v.to(device) for k, v in mb.items()}
         if router is not None:                         # EPI: route each example to its task adapter
@@ -462,21 +541,14 @@ def eval_task(a, model, tok, device, upto, mgr, router=None, gates=None):
     return metrics, preds, refs
 
 
-def main():
-    a = parse_args()
-    random.seed(a.seed)
-    np.random.seed(a.seed)
-    torch.manual_seed(a.seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(a.seed)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    os.makedirs(a.save, exist_ok=True)
-    complete_marker = os.path.join(a.save, ".complete")
-    if os.path.exists(complete_marker):
-        raise FileExistsError(f"run already complete: {a.save}")
-    manifest_path = os.path.join(a.save, "run_manifest.json")
-    checkpoint_path = os.path.join(a.save, "checkpoint_latest.pt")
-    requested_manifest = {
+RESUME_KEYS = ("method", "data_root", "seed", "model", "rank", "alpha", "dropout", "data_sha256", "runtime_sha256",
+               "micro_batch", "gradient_accumulation", "loss_group_size", "epochs", "num_tasks", "row_limit",
+               "scheduler", "prompt_mode", "gen_backend", "ours")
+
+
+def manifest_for(a):
+    """The run manifest a new run writes and a resumed run must match on RESUME_KEYS."""
+    return {
         "method": a.cl_method,
         "data_root": os.path.abspath(a.data_root),
         "seed": a.seed,
@@ -489,6 +561,7 @@ def main():
         "micro_batch": a.batch_size,
         "gradient_accumulation": a.grad_accum,
         "effective_batch": a.batch_size * a.grad_accum,
+        "loss_group_size": a.loss_group_size,
         "epochs": a.epochs,
         "num_tasks": a.num_tasks,
         "row_limit": a.limit,
@@ -496,19 +569,50 @@ def main():
         "warmup_ratio": a.warmup_ratio,
         "prompt_mode": "qwen_chat_template_thinking_disabled",
         "decoding": "greedy",
+        "gen_backend": effective_backend(a.cl_method, a.gen_backend),
         "status": "running",
         "completed_task": -1,
     }
+
+
+def main():
+    a = parse_args()
+    if a.loss_group_size is None:
+        a.loss_group_size = a.batch_size
+    if a.batch_size % a.loss_group_size:
+        raise ValueError(f"--batch-size {a.batch_size} is not a multiple of --loss-group-size {a.loss_group_size}")
+    if a.ours and a.loss_group_size != a.batch_size:
+        raise ValueError("--ours reads the whole batch's logits: --batch-size must equal --loss-group-size")
+    if a.cl_method == "migu" and a.loss_group_size != a.batch_size:
+        raise ValueError("MIGU builds its gradient mask from each step's activations: "
+                         "--batch-size must equal --loss-group-size")
+    a.vllm_py = None
+    if effective_backend(a.cl_method, a.gen_backend) == "vllm":
+        # before the run directory exists: a refused run leaves nothing to clean up
+        a.vllm_py, version = find_vllm_python()
+        vllm_params(cl_generation_config(meta_model(a.model_path), AutoTokenizer.from_pretrained(a.model_path)))
+        print(f"[cl:{a.cl_method}] generation backend: vLLM {version} ({a.vllm_py})", flush=True)
+    random.seed(a.seed)
+    np.random.seed(a.seed)
+    torch.manual_seed(a.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(a.seed)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    os.makedirs(a.save, exist_ok=True)
+    complete_marker = os.path.join(a.save, ".complete")
+    if os.path.exists(complete_marker):
+        raise FileExistsError(f"run already complete: {a.save}")
+    manifest_path = os.path.join(a.save, "run_manifest.json")
+    checkpoint_path = os.path.join(a.save, "checkpoint_latest.pt")
+    requested_manifest = manifest_for(a)
+    if a.ours:
+        requested_manifest["ours"] = "f12_pl"
     if os.path.exists(manifest_path):
         if not a.resume:
             raise FileExistsError(f"partial run exists; pass --resume or use a new path: {a.save}")
         with open(manifest_path, encoding="utf-8") as manifest_file:
             manifest = json.load(manifest_file)
-        for key in (
-            "method", "data_root", "seed", "model", "rank", "alpha", "dropout",
-            "data_sha256", "runtime_sha256", "micro_batch", "gradient_accumulation",
-            "epochs", "num_tasks", "row_limit", "scheduler", "prompt_mode"
-        ):
+        for key in RESUME_KEYS:
             if manifest.get(key) != requested_manifest.get(key):
                 raise ValueError(
                     f"resume manifest mismatch for {key}: "
@@ -545,9 +649,16 @@ def main():
     router = MahalanobisRouter() if isolate else None
     gates = gain_mod.GainGates(model, device) if method in GATED else None
     streams = None
-    if isolate:
+    if isolate or a.ours:
         with open(os.path.join(a.data_root, "streams.json"), encoding="utf-8") as stream_file:
             streams = json.load(stream_file)
+    ours = ours_mod = None
+    if a.ours:
+        # imported only here, so a plain baseline run never loads it
+        from cl_lora import ours as ours_mod
+        if method not in ours_mod.SUPPORTED:
+            raise ValueError(f"--ours supports {ours_mod.SUPPORTED}, not {method}")
+        ours = ours_mod.Ours(model)
 
     results = {}
     start_task = 0
@@ -606,6 +717,15 @@ def main():
                                train_A=method not in DESIGNED_B, train_B=True)
         train_ds = JsonlED(os.path.join(a.data_root, str(t), "train.jsonl"),
                            tok, a.max_length, a.max_prompt_length, "train", limit=a.limit)
+        if ours is not None and t > 0:
+            # the new adapter's lora_B is still zero here, so the model is the previous one:
+            # it labels this task's data and is frozen as the distillation teacher
+            path = ours_mod.prepare_task_data(
+                a, model, tok, t, streams, device, os.path.join(a.save, "ours_data", str(t)))
+            train_ds = ours_mod.OursTrainSet(
+                JsonlED(path, tok, a.max_length, a.max_prompt_length, "train"),
+                ours_mod.old_types_of(streams, t))
+            ours.start_task(model)
         if gates is not None:
             gates.clear_gates()                # calibration/setup below must run ungated
         if method in DESIGNED_B:
@@ -613,8 +733,10 @@ def main():
         if gates is not None:
             gates.add_branch(current)
         updates_per_epoch, total_updates = train_task(
-            a, model, train_ds, device, t, mgr, migu, tree, gates
+            a, model, train_ds, device, t, mgr, migu, tree, gates, ours
         )
+        if ours is not None:
+            ours.end_task()
         if method in DESIGNED_B:
             grow_inflora(a, model, train_ds, device, dualgpm)
         if gates is not None:

@@ -70,7 +70,7 @@ if [ -e "results/qwen3/ced/${RUN_NAME}" ]; then
     [ "${RESUME}" = "1" ] || { echo "run exists: ${RUN_NAME} (set RESUME=1 to continue)"; exit 1; }
     RUN_ROOT="results/qwen3/ced/${RUN_NAME}"
     [ -f "${RUN_ROOT}/run_manifest.json" ] || { echo "no manifest to resume from: ${RUN_NAME}"; exit 1; }
-    START_TASK=$(${HOME}/miniconda3/envs/mta/bin/python -c \
+    START_TASK=$(${PY:-${ENV_BIN:-$HOME/miniconda3/envs/mta/bin}/python} -c \
         "import json; print(json.load(open('${RUN_ROOT}/run_manifest.json'))['completed_task'] + 1)")
     RESUME_ARGS+=(--resume)
 fi
